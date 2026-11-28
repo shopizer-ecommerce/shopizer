@@ -1,3 +1,9 @@
 {
-    "java.configuration.updateBuildConfiguration": "interactive"
+    "java.configuration.updateBuildConfiguration": "interactive",
+    "i18n-ally.localesPaths": [
+        "sm-core-model/src/main/java/com/salesmanager/core/model/reference/language",
+        "sm-shop/src/main/java/com/salesmanager/shop/store/controller/language",
+        "sm-core/src/main/java/com/salesmanager/core/business/services/reference/language",
+        "sm-core/src/main/java/com/salesmanager/core/business/repositories/reference/language"
+    ]
 }
