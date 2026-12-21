@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.salesmanager.core.model.inventory.checkout.CheckoutAttempt;
 
@@ -17,6 +18,7 @@ public interface CheckoutAttemptRepository
      * Finds a checkout attempt using its idempotency key
      * within a particular merchant store.
      */
+    @Transactional(readOnly = true)
     CheckoutAttempt findByIdempotencyKeyAndMerchantStore_Id(
             String idempotencyKey,
             Integer  merchantStoreId);

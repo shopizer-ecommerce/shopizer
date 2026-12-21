@@ -3,6 +3,7 @@ package com.salesmanager.shop.store.api.v1.order;
 import java.security.Principal;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -350,9 +351,14 @@ public class OrderApi {
 			@Valid @RequestBody PersistableOrder order, // order
 			@ApiIgnore MerchantStore merchantStore,
 			@ApiIgnore Language language,
-			@RequestHeader("Idempotency-Key") String idempotencyKey,
+			@RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
 			HttpServletRequest request,
 			HttpServletResponse response, Locale locale) throws Exception {
+
+			String effectiveIdempotencyKey = idempotencyKey;
+			if (effectiveIdempotencyKey == null || effectiveIdempotencyKey.trim().isEmpty()) {
+				effectiveIdempotencyKey = UUID.randomUUID().toString();
+			}
 
 		try {
 			Principal principal = request.getUserPrincipal();
@@ -385,7 +391,8 @@ public class OrderApi {
 			order.setShoppingCartId(cart.getId());
 			order.setCustomerId(customer.getId());//That is an existing customer purchasing
 
-			Order modelOrder = orderFacade.processOrder(order, customer, merchantStore, language, locale,idempotencyKey);
+			Order modelOrder = orderFacade.processOrder(
+					order, customer, merchantStore, language, locale, effectiveIdempotencyKey);
 			Long orderId = modelOrder.getId();
 			modelOrder.setId(orderId);
 
@@ -422,7 +429,12 @@ public class OrderApi {
 			@Valid @RequestBody PersistableAnonymousOrder order,//order
 			@ApiIgnore MerchantStore merchantStore,
 			@ApiIgnore Language language,
-			@RequestHeader("Idempotency-Key") String idempotencyKey) {
+			@RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+
+		String effectiveIdempotencyKey = idempotencyKey;
+		if (effectiveIdempotencyKey == null || effectiveIdempotencyKey.trim().isEmpty()) {
+			effectiveIdempotencyKey = UUID.randomUUID().toString();
+		}
 
 		Validate.notNull(order.getCustomer(), "Customer must not be null");
 
@@ -458,7 +470,7 @@ public class OrderApi {
 			order.setShoppingCartId(cart.getId());
 
 			Order modelOrder = orderFacade.processOrder(order, customer, merchantStore, language,
-					LocaleUtils.getLocale(language),idempotencyKey);
+					LocaleUtils.getLocale(language), effectiveIdempotencyKey);
 			Long orderId = modelOrder.getId();
 			//populate order confirmation
 			order.setId(orderId);

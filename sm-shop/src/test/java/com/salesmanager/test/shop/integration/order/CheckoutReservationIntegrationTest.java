@@ -231,6 +231,15 @@ class CheckoutReservationIntegrationTest extends ServicesTestSupport {
         assertEquals(1, reservations.get(0).getQuantity());
     }
 
+    @Test
+    void shouldAllowCheckoutWithoutIdempotencyHeader() throws Exception {
+        CheckoutFixture fixture = createFixture(5, 1);
+
+        ResponseEntity<String> response = executeCheckout(fixture, null);
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+    }
+
     /**
      * All physical products in a single cart should be reserved by one checkout.
      */
@@ -1019,7 +1028,9 @@ class CheckoutReservationIntegrationTest extends ServicesTestSupport {
         HttpHeaders headers = new HttpHeaders();
         headers.putAll(fixture.customerContext.getHeaders());
         headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("Idempotency-Key", idempotencyKey);
+        if (idempotencyKey != null) {
+            headers.set("Idempotency-Key", idempotencyKey);
+        }
 
         HttpEntity<PersistableOrder> request =
                 new HttpEntity<>(checkoutOrder, headers);

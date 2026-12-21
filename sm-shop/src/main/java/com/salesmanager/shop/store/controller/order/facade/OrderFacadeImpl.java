@@ -340,9 +340,7 @@ public class OrderFacadeImpl implements OrderFacade {
 	        ShopOrder order,
 	        Customer customer,
 	        MerchantStore store,
-	        Language language,
-	        String idempotencyKey
-	) throws ServiceException {
+	        Language language) throws ServiceException {
 
 	    return processOrderModel(order, customer, null, store, language);
 	}
@@ -1442,7 +1440,8 @@ public class OrderFacadeImpl implements OrderFacade {
 
 			checkoutAttempt =
 			        checkoutAttemptService.claimForProcessing(
-			                checkoutAttempt.getId()
+			                checkoutAttempt.getId(),
+			                requestedInventory
 			        );
 			processingClaimed = true;
 			

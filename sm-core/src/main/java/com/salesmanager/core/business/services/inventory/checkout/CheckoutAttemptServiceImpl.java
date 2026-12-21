@@ -2,28 +2,40 @@
 package com.salesmanager.core.business.services.inventory.checkout;
 
 import java.util.Objects;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import com.salesmanager.core.business.exception.ServiceException;
 import com.salesmanager.core.business.repositories.inventory.checkout.CheckoutAttemptRepository;
+import com.salesmanager.core.business.repositories.inventory.reservation.InventoryReservationRepository;
 import com.salesmanager.core.model.inventory.checkout.CheckoutAttempt;
 import com.salesmanager.core.model.inventory.checkout.CheckoutAttemptStatus;
+import com.salesmanager.core.model.inventory.reservation.InventoryReservation;
+import com.salesmanager.core.model.inventory.reservation.ReservationStatus;
 import com.salesmanager.core.model.merchant.MerchantStore;
 
 @Service
 public class CheckoutAttemptServiceImpl implements CheckoutAttemptService {
 
     private final CheckoutAttemptRepository checkoutAttemptRepository;
+    private final InventoryReservationRepository inventoryReservationRepository;
 
     public CheckoutAttemptServiceImpl(
-            CheckoutAttemptRepository checkoutAttemptRepository) {
+            CheckoutAttemptRepository checkoutAttemptRepository,
+            InventoryReservationRepository inventoryReservationRepository) {
         this.checkoutAttemptRepository = checkoutAttemptRepository;
+        this.inventoryReservationRepository = inventoryReservationRepository;
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public CheckoutAttempt createOrGet(
             String idempotencyKey,
             Long cartId,
@@ -87,12 +99,43 @@ public class CheckoutAttemptServiceImpl implements CheckoutAttemptService {
         attempt.setMerchantStore(merchantStore);
         attempt.setStatus(CheckoutAttemptStatus.CREATED);
 
-        return checkoutAttemptRepository.saveAndFlush(attempt);
+        try {
+            return checkoutAttemptRepository.saveAndFlush(attempt);
+        } catch (DataIntegrityViolationException exception) {
+            // The insert transaction has already rolled back before this lookup.
+            CheckoutAttempt winner = checkoutAttemptRepository
+                    .findByIdempotencyKeyAndMerchantStore_Id(
+                            normalizedKey,
+                            merchantStore.getId());
+            if (winner == null) {
+                throw exception;
+            }
+
+            if (!Objects.equals(winner.getCartId(), cartId)
+                    || !Objects.equals(winner.getCustomerId(), customerId)) {
+                throw new ServiceException(
+                        ServiceException.EXCEPTION_VALIDATION,
+                        "Idempotency key is already associated with a different checkout");
+            }
+
+            return winner;
+        }
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public CheckoutAttempt claimForProcessing(Long attemptId)
+            throws ServiceException {
+        throw new ServiceException(
+                ServiceException.EXCEPTION_VALIDATION,
+                "Expected physical inventory is required to process checkout");
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public CheckoutAttempt claimForProcessing(
+            Long attemptId,
+            Map<Long, Integer> expectedInventory)
             throws ServiceException {
 
         if (attemptId == null) {
@@ -122,6 +165,41 @@ public class CheckoutAttemptServiceImpl implements CheckoutAttemptService {
             throw new ServiceException(
                     ServiceException.EXCEPTION_VALIDATION,
                     "Checkout cannot be processed in its current state");
+        }
+
+        if (expectedInventory == null) {
+            throw new ServiceException(
+                    ServiceException.EXCEPTION_VALIDATION,
+                    "Expected inventory is required to process checkout");
+        }
+
+        List<InventoryReservation> reservations =
+                inventoryReservationRepository.findByCheckoutAttemptIdForUpdate(
+                        attemptId);
+        Map<Long, Integer> reservedInventory = new HashMap<>();
+        Date now = new Date();
+
+        for (InventoryReservation reservation : reservations) {
+            if (reservation.getStatus() != ReservationStatus.ACTIVE
+                    || reservation.getExpiresAt() == null
+                    || !reservation.getExpiresAt().after(now)
+                    || reservation.getQuantity() == null
+                    || reservation.getQuantity() <= 0
+                    || reservation.getProductAvailability() == null
+                    || reservation.getProductAvailability().getId() == null) {
+                throw new ServiceException(
+                        ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                        "Checkout inventory reservation is invalid or expired");
+            }
+            reservedInventory.put(
+                    reservation.getProductAvailability().getId(),
+                    reservation.getQuantity());
+        }
+
+        if (!expectedInventory.equals(reservedInventory)) {
+            throw new ServiceException(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    "Checkout inventory reservations do not match physical order items");
         }
 
         attempt.setStatus(CheckoutAttemptStatus.PROCESSING);

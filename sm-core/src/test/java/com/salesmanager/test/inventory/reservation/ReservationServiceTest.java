@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Collection;
 import java.util.Date;
 
 import org.junit.Test;
@@ -77,7 +78,8 @@ public class ReservationServiceTest {
         when(inventoryReservationRepository.sumActiveReservedQuantity(
                 eq(availabilityId),
                 eq(ReservationStatus.ACTIVE),
-                any(Date.class)))
+                any(Date.class),
+                any()))
                 .thenReturn(0L);
 
         when(inventoryReservationRepository.save(any(InventoryReservation.class)))
@@ -132,7 +134,8 @@ public class ReservationServiceTest {
         when(inventoryReservationRepository.sumActiveReservedQuantity(
                 eq(availabilityId),
                 eq(ReservationStatus.ACTIVE),
-                any(Date.class)))
+                any(Date.class),
+                any()))
                 .thenReturn(8L);
 
         try {
@@ -200,7 +203,8 @@ public class ReservationServiceTest {
                 .sumActiveReservedQuantity(
                         eq(availabilityId),
                         eq(ReservationStatus.ACTIVE),
-                        any(Date.class));
+                        any(Date.class),
+                        any());
     }
 
     // =========================================================
@@ -237,6 +241,10 @@ public class ReservationServiceTest {
                         ReservationStatus.ACTIVE,
                         futureDate());
 
+        when(inventoryReservationRepository.findCheckoutAttemptIdByReservationId(reservationId))
+                .thenReturn(4L);
+        when(checkoutAttemptRepository.findByIdForUpdate(4L))
+                .thenReturn(checkoutAttempt);
         when(inventoryReservationRepository.findByIdForUpdate(reservationId))
                 .thenReturn(reservation);
 
@@ -294,6 +302,10 @@ public class ReservationServiceTest {
                         ReservationStatus.CONFIRMED,
                         futureDate());
 
+        when(inventoryReservationRepository.findCheckoutAttemptIdByReservationId(reservationId))
+                .thenReturn(5L);
+        when(checkoutAttemptRepository.findByIdForUpdate(5L))
+                .thenReturn(checkoutAttempt);
         when(inventoryReservationRepository.findByIdForUpdate(reservationId))
                 .thenReturn(reservation);
 
@@ -345,6 +357,10 @@ public class ReservationServiceTest {
                         ReservationStatus.ACTIVE,
                         pastDate());
 
+        when(inventoryReservationRepository.findCheckoutAttemptIdByReservationId(reservationId))
+                .thenReturn(6L);
+        when(checkoutAttemptRepository.findByIdForUpdate(6L))
+                .thenReturn(checkoutAttempt);
         when(inventoryReservationRepository.findByIdForUpdate(reservationId))
                 .thenReturn(reservation);
 
@@ -363,6 +379,46 @@ public class ReservationServiceTest {
 
         verify(productAvailabilityRepository, never())
                 .save(any(ProductAvailability.class));
+    }
+
+    @Test
+    public void shouldConfirmExpiredReservationForProtectedPaymentAttemptOnce()
+            throws Exception {
+
+        Long reservationId = 204L;
+        Long availabilityId = 107L;
+        ProductAvailability availability =
+                createAvailability(availabilityId, 10, 8L);
+        CheckoutAttempt checkoutAttempt = createCheckoutAttempt(8L);
+        checkoutAttempt.setStatus(CheckoutAttemptStatus.CAPTURE_PROCESSING);
+        InventoryReservation reservation = createReservation(
+                reservationId, availability, checkoutAttempt, 4,
+                ReservationStatus.ACTIVE, pastDate());
+
+        when(inventoryReservationRepository.findCheckoutAttemptIdByReservationId(reservationId))
+                .thenReturn(8L);
+        when(checkoutAttemptRepository.findByIdForUpdate(8L))
+                .thenReturn(checkoutAttempt);
+        when(inventoryReservationRepository.findByIdForUpdate(reservationId))
+                .thenReturn(reservation);
+        when(productAvailabilityRepository.findByIdForUpdate(availabilityId))
+                .thenReturn(availability);
+        when(productAvailabilityRepository.save(availability))
+                .thenReturn(availability);
+        when(inventoryReservationRepository.save(reservation))
+                .thenReturn(reservation);
+
+        InventoryReservation firstConfirmation =
+                reservationService.confirm(reservationId);
+        InventoryReservation repeatedConfirmation =
+                reservationService.confirm(reservationId);
+
+        assertSame(reservation, firstConfirmation);
+        assertSame(reservation, repeatedConfirmation);
+        assertEquals(Integer.valueOf(6), availability.getProductQuantity());
+        assertEquals(ReservationStatus.CONFIRMED, reservation.getStatus());
+        verify(productAvailabilityRepository, org.mockito.Mockito.times(1))
+                .save(availability);
     }
 
     /**
@@ -390,6 +446,10 @@ public class ReservationServiceTest {
                         ReservationStatus.RELEASED,
                         futureDate());
 
+        when(inventoryReservationRepository.findCheckoutAttemptIdByReservationId(reservationId))
+                .thenReturn(7L);
+        when(checkoutAttemptRepository.findByIdForUpdate(7L))
+                .thenReturn(checkoutAttempt);
         when(inventoryReservationRepository.findByIdForUpdate(reservationId))
                 .thenReturn(reservation);
 
@@ -619,6 +679,9 @@ public class ReservationServiceTest {
                         any(Date.class)))
                 .thenReturn(Arrays.asList(reservation));
 
+        when(checkoutAttemptRepository.findByIdForUpdate(checkoutAttempt.getId()))
+                .thenReturn(checkoutAttempt);
+
         when(inventoryReservationRepository.findByIdForUpdate(reservationId))
                 .thenReturn(reservation);
 
@@ -709,6 +772,97 @@ public class ReservationServiceTest {
 
         verify(inventoryReservationRepository, never())
                 .save(any(InventoryReservation.class));
+    }
+
+    @Test
+    public void shouldReactivateExpiredReservationForSameEligibleAttempt()
+            throws Exception {
+
+        Long availabilityId = 700L;
+        CheckoutAttempt attempt = createCheckoutAttempt(70L);
+        attempt.setStatus(CheckoutAttemptStatus.RESERVED);
+        ProductAvailability availability = createAvailability(availabilityId, 5, 70L);
+        InventoryReservation existing = createReservation(
+                701L, availability, attempt, 2, ReservationStatus.ACTIVE, pastDate());
+
+        stubReservationContext(attempt, availability);
+        when(inventoryReservationRepository
+                .findByCheckoutAttempt_IdAndProductAvailability_Id(70L, availabilityId))
+                .thenReturn(existing);
+        when(inventoryReservationRepository.sumActiveReservedQuantity(
+                eq(availabilityId), eq(ReservationStatus.ACTIVE), any(Date.class), any()))
+                .thenReturn(0L);
+        when(inventoryReservationRepository.save(existing)).thenReturn(existing);
+        when(checkoutAttemptRepository.save(attempt)).thenReturn(attempt);
+
+        InventoryReservation result = reservationService.reserve(attempt, availabilityId, 2);
+
+        assertSame(existing, result);
+        assertEquals(ReservationStatus.ACTIVE, result.getStatus());
+        assertEquals(Integer.valueOf(2), result.getQuantity());
+        assertNotNull(result.getExpiresAt());
+        assertEquals(true, result.getExpiresAt().after(new Date()));
+    }
+
+    @Test
+    public void shouldPassPaymentProtectedStatesToReservationAggregate()
+            throws Exception {
+
+        Long availabilityId = 702L;
+        CheckoutAttempt attempt = createCheckoutAttempt(71L);
+        ProductAvailability availability = createAvailability(availabilityId, 1, 71L);
+        stubReservationContext(attempt, availability);
+        when(inventoryReservationRepository
+                .findByCheckoutAttempt_IdAndProductAvailability_Id(71L, availabilityId))
+                .thenReturn(null);
+        when(inventoryReservationRepository.sumActiveReservedQuantity(
+                eq(availabilityId), eq(ReservationStatus.ACTIVE), any(Date.class), any()))
+                .thenReturn(1L);
+
+        try {
+            reservationService.reserve(attempt, availabilityId, 1);
+            fail("Expected protected reservation to consume available stock");
+        } catch (ServiceException exception) {
+            assertEquals(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    exception.getExceptionType());
+        }
+
+        org.mockito.ArgumentCaptor<Collection> statuses =
+                org.mockito.ArgumentCaptor.forClass(Collection.class);
+        verify(inventoryReservationRepository).sumActiveReservedQuantity(
+                eq(availabilityId), eq(ReservationStatus.ACTIVE), any(Date.class),
+                statuses.capture());
+        assertEquals(true, statuses.getValue().contains(CheckoutAttemptStatus.PROCESSING));
+        assertEquals(true, statuses.getValue().contains(CheckoutAttemptStatus.PAYMENT_PENDING));
+        assertEquals(true, statuses.getValue().contains(CheckoutAttemptStatus.CAPTURE_PROCESSING));
+        assertEquals(true, statuses.getValue().contains(CheckoutAttemptStatus.REQUIRES_RECONCILIATION));
+    }
+
+    @Test
+    public void shouldNotReactivateReleasedReservation()
+            throws Exception {
+
+        Long availabilityId = 703L;
+        CheckoutAttempt attempt = createCheckoutAttempt(72L);
+        attempt.setStatus(CheckoutAttemptStatus.RESERVED);
+        ProductAvailability availability = createAvailability(availabilityId, 5, 72L);
+        InventoryReservation released = createReservation(
+                704L, availability, attempt, 1, ReservationStatus.RELEASED, pastDate());
+        stubReservationContext(attempt, availability);
+        when(inventoryReservationRepository
+                .findByCheckoutAttempt_IdAndProductAvailability_Id(72L, availabilityId))
+                .thenReturn(released);
+
+        try {
+            reservationService.reserve(attempt, availabilityId, 1);
+            fail("Released reservations must not be reactivated");
+        } catch (ServiceException expected) {
+            assertEquals(ServiceException.EXCEPTION_VALIDATION,
+                    expected.getExceptionType());
+        }
+
+        verify(inventoryReservationRepository, never()).save(any(InventoryReservation.class));
     }
 
     // =========================================================

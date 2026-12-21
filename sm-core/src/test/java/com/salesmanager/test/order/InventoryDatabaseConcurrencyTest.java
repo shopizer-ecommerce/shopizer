@@ -13,6 +13,8 @@ import org.springframework.context.annotation.Import;
 
 import com.salesmanager.core.business.services.inventory.reservation.ReservationService;
 import com.salesmanager.core.business.services.inventory.reservation.ReservationServiceImpl;
+import com.salesmanager.core.business.services.inventory.checkout.CheckoutAttemptService;
+import com.salesmanager.core.business.services.inventory.checkout.CheckoutAttemptServiceImpl;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -78,7 +80,7 @@ public class InventoryDatabaseConcurrencyTest {
             InventoryReservationRepository.class,
             CheckoutAttemptRepository.class
     })
-    @Import(ReservationServiceImpl.class)
+    @Import({ReservationServiceImpl.class, CheckoutAttemptServiceImpl.class})
     static class TestConfig {
     }
     
@@ -87,6 +89,9 @@ public class InventoryDatabaseConcurrencyTest {
     
     @Autowired
     private ReservationService reservationService;
+
+    @Autowired
+    private CheckoutAttemptService checkoutAttemptService;
     
     @Autowired
     private InventoryReservationRepository inventoryReservationRepository;
@@ -494,7 +499,8 @@ public class InventoryDatabaseConcurrencyTest {
                                 .sumActiveReservedQuantity(
                                         availabilityId,
                                         ReservationStatus.ACTIVE,
-                                        new Date());
+                                        new Date(),
+                                        Collections.emptyList());
 
                 assertNotNull(availability);
 
@@ -1127,7 +1133,8 @@ public class InventoryDatabaseConcurrencyTest {
                     inventoryReservationRepository.sumActiveReservedQuantity(
                             availabilityId,
                             ReservationStatus.ACTIVE,
-                            new Date()
+                            new Date(),
+                            Collections.emptyList()
                     );
 
             assertNotNull(availability);
@@ -1186,7 +1193,8 @@ public class InventoryDatabaseConcurrencyTest {
                     inventoryReservationRepository.sumActiveReservedQuantity(
                             availabilityId,
                             ReservationStatus.ACTIVE,
-                            new Date()
+                            new Date(),
+                            Collections.emptyList()
                     );
 
             assertNotNull(availability);
@@ -1263,7 +1271,7 @@ public class InventoryDatabaseConcurrencyTest {
 
         transactionTemplate.execute(status -> {
 
-            List<Object[]> columns = entityManager
+            List<?> columns = entityManager
                     .createNativeQuery(
                             "SELECT COLUMN_NAME, ORDINAL_POSITION " +
                             "FROM INFORMATION_SCHEMA.COLUMNS " +
@@ -1272,10 +1280,11 @@ public class InventoryDatabaseConcurrencyTest {
                     )
                     .getResultList();
 
-            for (Object[] column : columns) {
+            for (Object column : columns) {
+			Object[] columnData = (Object[]) column;
                 System.out.println(
-                        "COLUMN: " + column[0] +
-                        " | POSITION: " + column[1]
+                        "COLUMN: " + columnData[0] +
+                        " | POSITION: " + columnData[1]
                 );
             }
 
@@ -1518,6 +1527,47 @@ public class InventoryDatabaseConcurrencyTest {
                 duplicateRejected
         );
     }
+
+    @Test
+    public void shouldReuseWinningAttemptForConcurrentSameKeyRequests()
+            throws Exception {
+
+        Long availabilityId = createCommittedInventoryFixture("IDEMPOTENCY_RACE");
+        MerchantStore store = transactionTemplate.execute(status -> {
+            ProductAvailability availability =
+                    entityManager.find(ProductAvailability.class, availabilityId);
+            return availability.getMerchantStore();
+        });
+
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<CheckoutAttempt> first = executor.submit(() -> {
+                start.await();
+                return checkoutAttemptService.createOrGet(
+                        "CONCURRENT-IDEMPOTENCY-KEY", 2001L, 3001L, store);
+            });
+            Future<CheckoutAttempt> second = executor.submit(() -> {
+                start.await();
+                return checkoutAttemptService.createOrGet(
+                        "CONCURRENT-IDEMPOTENCY-KEY", 2001L, 3001L, store);
+            });
+
+            start.countDown();
+            CheckoutAttempt firstResult = first.get(10, TimeUnit.SECONDS);
+            CheckoutAttempt secondResult = second.get(10, TimeUnit.SECONDS);
+
+            assertNotNull(firstResult);
+            assertEquals(firstResult.getId(), secondResult.getId());
+            CheckoutAttempt persisted = checkoutAttemptRepository
+                    .findByIdempotencyKeyAndMerchantStore_Id(
+                            "CONCURRENT-IDEMPOTENCY-KEY", store.getId());
+            assertNotNull(persisted);
+            assertEquals(firstResult.getId(), persisted.getId());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
     
     @Test
     public void shouldAllowSameIdempotencyKeyForDifferentMerchants() {
@@ -1701,6 +1751,32 @@ public class InventoryDatabaseConcurrencyTest {
                 "Reservation must remain ACTIVE while payment is pending",
                 ReservationStatus.ACTIVE,
                 result.getStatus());
+
+        Long protectedQuantity = transactionTemplate.execute(status ->
+                inventoryReservationRepository.sumActiveReservedQuantity(
+                        availabilityId,
+                        ReservationStatus.ACTIVE,
+                        new Date(),
+                        java.util.Arrays.asList(
+                                CheckoutAttemptStatus.PROCESSING,
+                                CheckoutAttemptStatus.PAYMENT_PENDING,
+                                CheckoutAttemptStatus.CAPTURE_PROCESSING,
+                                CheckoutAttemptStatus.REQUIRES_RECONCILIATION)));
+        assertEquals(Long.valueOf(2), protectedQuantity);
+
+        Long competingAttemptId = createCommittedCheckoutAttempt(
+                availabilityId, "PAYMENT_PENDING_COMPETITOR");
+        CheckoutAttempt competingAttempt = new CheckoutAttempt();
+        competingAttempt.setId(competingAttemptId);
+        try {
+            reservationService.reserve(competingAttempt, availabilityId, 9);
+            org.junit.Assert.fail(
+                    "Expired payment-pending reservation must continue protecting stock");
+        } catch (ServiceException exception) {
+            assertEquals(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    exception.getExceptionType());
+        }
     }
     
     @Test
@@ -1799,6 +1875,46 @@ public class InventoryDatabaseConcurrencyTest {
                 "Reservation must remain ACTIVE until payment is reconciled",
                 ReservationStatus.ACTIVE,
                 result.getStatus());
+
+        Long competingAttemptId = createCommittedCheckoutAttempt(
+                availabilityId, "RECONCILIATION_COMPETITOR");
+        CheckoutAttempt competingAttempt = new CheckoutAttempt();
+        competingAttempt.setId(competingAttemptId);
+        try {
+            reservationService.reserve(competingAttempt, availabilityId, 9);
+            org.junit.Assert.fail(
+                    "Expired uncertain-payment reservation must continue protecting stock");
+        } catch (ServiceException exception) {
+            assertEquals(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    exception.getExceptionType());
+        }
+    }
+
+    @Test
+    public void shouldCommitProcessingClaimOnlyWithCompletePhysicalReservations()
+            throws Exception {
+
+        Long availabilityId = createCommittedInventoryFixture("PROCESSING_CLAIM");
+        Long attemptId = createCommittedCheckoutAttempt(
+                availabilityId, "PROCESSING_CLAIM");
+        CheckoutAttempt attempt = new CheckoutAttempt();
+        attempt.setId(attemptId);
+
+        reservationService.reserve(attempt, availabilityId, 2);
+
+        CheckoutAttempt claimed = checkoutAttemptService.claimForProcessing(
+                attemptId,
+                java.util.Collections.singletonMap(availabilityId, 2));
+
+        assertEquals(CheckoutAttemptStatus.PROCESSING, claimed.getStatus());
+
+        entityManager.clear();
+        CheckoutAttempt committedAttempt = checkoutAttemptRepository
+                .findById(attemptId)
+                .orElse(null);
+        assertNotNull(committedAttempt);
+        assertEquals(CheckoutAttemptStatus.PROCESSING, committedAttempt.getStatus());
     }
     // ---------------------------------------------------------
     // REUSABLE TEST FIXTURE HELPERS
@@ -2084,7 +2200,8 @@ public class InventoryDatabaseConcurrencyTest {
                 inventoryReservationRepository.sumActiveReservedQuantity(
                         availabilityId,
                         ReservationStatus.ACTIVE,
-                        new Date()
+                        new Date(),
+                        Collections.emptyList()
                 )
         );
 

@@ -4,6 +4,7 @@ package com.salesmanager.core.business.services.inventory.checkout;
 import com.salesmanager.core.business.exception.ServiceException;
 import com.salesmanager.core.model.inventory.checkout.CheckoutAttempt;
 import com.salesmanager.core.model.merchant.MerchantStore;
+import java.util.Map;
 
 public interface CheckoutAttemptService {
 
@@ -15,6 +16,11 @@ public interface CheckoutAttemptService {
     ) throws ServiceException;
 
     CheckoutAttempt claimForProcessing(Long attemptId)
+            throws ServiceException;
+
+    CheckoutAttempt claimForProcessing(
+            Long attemptId,
+            Map<Long, Integer> expectedInventory)
             throws ServiceException;
 
     CheckoutAttempt markConfirmed(Long attemptId)

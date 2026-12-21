@@ -10,6 +10,8 @@ import java.util.TreeMap;
 import com.salesmanager.core.model.merchant.MerchantStore;
 import java.util.Date;
 import java.util.List;
+import java.util.EnumSet;
+import java.util.Set;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,6 +27,13 @@ import com.salesmanager.core.model.inventory.checkout.CheckoutAttempt;
 import com.salesmanager.core.model.inventory.checkout.CheckoutAttemptStatus;
 @Service
 public class ReservationServiceImpl implements ReservationService {
+
+    private static final Set<CheckoutAttemptStatus> PAYMENT_PROTECTED_STATUSES =
+            EnumSet.of(
+                    CheckoutAttemptStatus.PROCESSING,
+                    CheckoutAttemptStatus.PAYMENT_PENDING,
+                    CheckoutAttemptStatus.CAPTURE_PROCESSING,
+                    CheckoutAttemptStatus.REQUIRES_RECONCILIATION);
 
     private final ProductAvailabilityRepository productAvailabilityRepository;
 
@@ -214,9 +223,18 @@ public class ReservationServiceImpl implements ReservationService {
                 return existing;
             }
 
-            throw new ServiceException(
-                    ServiceException.EXCEPTION_VALIDATION,
-                    "This checkout reservation is no longer reusable");
+            boolean expiredReusable = existing.getStatus() == ReservationStatus.EXPIRED
+                    || (existing.getStatus() == ReservationStatus.ACTIVE
+                            && existing.getExpiresAt() != null
+                            && !existing.getExpiresAt().after(currentTime));
+
+            if (!expiredReusable
+                    || (lockedAttempt.getStatus() != CheckoutAttemptStatus.CREATED
+                    && lockedAttempt.getStatus() != CheckoutAttemptStatus.RESERVED)) {
+                throw new ServiceException(
+                        ServiceException.EXCEPTION_VALIDATION,
+                        "This checkout reservation is no longer reusable");
+            }
         }
 
         // 6. Read physical stock
@@ -231,7 +249,8 @@ public class ReservationServiceImpl implements ReservationService {
                 inventoryReservationRepository.sumActiveReservedQuantity(
                         availabilityId,
                         ReservationStatus.ACTIVE,
-                        now);
+                        now,
+                        PAYMENT_PROTECTED_STATUSES);
 
         if (reservedQuantity == null) {
             reservedQuantity = 0L;
@@ -247,10 +266,12 @@ public class ReservationServiceImpl implements ReservationService {
         }
 
         // 9. Create reservation
-        InventoryReservation reservation = new InventoryReservation();
-
-        reservation.setCheckoutAttempt(lockedAttempt);
-        reservation.setProductAvailability(availability);
+        InventoryReservation reservation = existing;
+        if (reservation == null) {
+            reservation = new InventoryReservation();
+            reservation.setCheckoutAttempt(lockedAttempt);
+            reservation.setProductAvailability(availability);
+        }
         reservation.setQuantity(quantity);
         reservation.setStatus(ReservationStatus.ACTIVE);
 
@@ -289,11 +310,34 @@ public class ReservationServiceImpl implements ReservationService {
                     "Reservation ID cannot be null");
         }
 
-        // 2. Lock the reservation record
+        // Read only the association ID so locks can be acquired in the established
+        // checkout-attempt -> reservation -> inventory order used by expiry.
+        Long checkoutAttemptId =
+                inventoryReservationRepository
+                        .findCheckoutAttemptIdByReservationId(reservationId);
+
+        if (checkoutAttemptId == null) {
+            throw new ServiceException(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    "Reservation not found");
+        }
+
+        CheckoutAttempt checkoutAttempt =
+                checkoutAttemptRepository.findByIdForUpdate(checkoutAttemptId);
+
+        if (checkoutAttempt == null) {
+            throw new ServiceException(
+                    ServiceException.EXCEPTION_INVENTORY_MISMATCH,
+                    "Checkout attempt not found");
+        }
+
+        // Lock the reservation only after its checkout attempt.
         InventoryReservation reservation =
                 inventoryReservationRepository.findByIdForUpdate(reservationId);
 
-        if (reservation == null) {
+        if (reservation == null
+                || reservation.getCheckoutAttempt() == null
+                || !checkoutAttemptId.equals(reservation.getCheckoutAttempt().getId())) {
             throw new ServiceException(
                     ServiceException.EXCEPTION_INVENTORY_MISMATCH,
                     "Reservation not found");
@@ -314,8 +358,9 @@ public class ReservationServiceImpl implements ReservationService {
         // 5. Check expiration
         Date now = new Date();
 
-        if (reservation.getExpiresAt() == null
-                || !reservation.getExpiresAt().after(now)) {
+        if ((reservation.getExpiresAt() == null
+                || !reservation.getExpiresAt().after(now))
+                && !PAYMENT_PROTECTED_STATUSES.contains(checkoutAttempt.getStatus())) {
 
             throw new ServiceException(
                     ServiceException.EXCEPTION_VALIDATION,
@@ -512,6 +557,18 @@ public class ReservationServiceImpl implements ReservationService {
 
         for (InventoryReservation candidate : expiredCandidates) {
 
+            CheckoutAttempt candidateAttempt = candidate.getCheckoutAttempt();
+            if (candidateAttempt == null || candidateAttempt.getId() == null) {
+                continue;
+            }
+
+            // Use the same attempt-before-reservation lock order as checkout claims.
+            CheckoutAttempt attempt = checkoutAttemptRepository.findByIdForUpdate(
+                    candidateAttempt.getId());
+            if (attempt == null) {
+                continue;
+            }
+
             InventoryReservation reservation =
                     inventoryReservationRepository.findByIdForUpdate(
                             candidate.getId());
@@ -530,9 +587,7 @@ public class ReservationServiceImpl implements ReservationService {
                 continue;
             }
 
-            CheckoutAttempt attempt = reservation.getCheckoutAttempt();
-
-            if (attempt == null || attempt.getStatus() == null) {
+            if (attempt.getStatus() == null) {
                 continue;
             }
 
