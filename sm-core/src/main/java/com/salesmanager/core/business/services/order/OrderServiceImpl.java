@@ -116,15 +116,60 @@ public class OrderServiceImpl  extends SalesManagerEntityServiceImpl<Long, Order
     @Override
     public Order processOrder(Order order, Customer customer, List<ShoppingCartItem> items, OrderTotalSummary summary, Payment payment, MerchantStore store) throws ServiceException {
 
-    	return process(order, customer, items, summary, payment, null, store);
+    	return process(order, customer, items, summary, payment, null, store,false);
     }
 
     @Override
     public Order processOrder(Order order, Customer customer, List<ShoppingCartItem> items, OrderTotalSummary summary, Payment payment, Transaction transaction, MerchantStore store) throws ServiceException {
-    	return process(order, customer, items, summary, payment, transaction, store);
+    	return process(order, customer, items, summary, payment, transaction, store,false);
+    }
+    
+    @Override
+    public Order processOrder(
+            Order order,
+            Customer customer,
+            List<ShoppingCartItem> items,
+            OrderTotalSummary summary,
+            Payment payment,
+            MerchantStore store,
+            boolean inventoryManagedByReservation) throws ServiceException {
+
+        return process(
+                order,
+                customer,
+                items,
+                summary,
+                payment,
+                null,
+                store,
+                inventoryManagedByReservation
+        );
     }
 
-	private Order process(Order order, Customer customer, List<ShoppingCartItem> items, OrderTotalSummary summary, Payment payment, Transaction transaction, MerchantStore store) throws ServiceException {
+    @Override
+    public Order processOrder(
+            Order order,
+            Customer customer,
+            List<ShoppingCartItem> items,
+            OrderTotalSummary summary,
+            Payment payment,
+            Transaction transaction,
+            MerchantStore store,
+            boolean inventoryManagedByReservation) throws ServiceException {
+
+        return process(
+                order,
+                customer,
+                items,
+                summary,
+                payment,
+                transaction,
+                store,
+                inventoryManagedByReservation
+        );
+    }
+
+	private Order process(Order order, Customer customer, List<ShoppingCartItem> items, OrderTotalSummary summary, Payment payment, Transaction transaction, MerchantStore store,boolean inventoryManagedByReservation) throws ServiceException {
 
 
     	Validate.notNull(order, "Order cannot be null");
@@ -190,11 +235,14 @@ public class OrderServiceImpl  extends SalesManagerEntityServiceImpl<Long, Order
         /**
          * decrement inventory
          */
+    	if (!inventoryManagedByReservation) {
+    		
+    	
     	LOGGER.debug( "Update inventory" );
         Set<OrderProduct> products = order.getOrderProducts();
         for(OrderProduct orderProduct : products) {
             orderProduct.getProductQuantity();
-            Product p = productService.getById(orderProduct.getId());
+            Product p = productService.getBySku(orderProduct.getSku(), store);
             if(p == null)
                 throw new ServiceException(ServiceException.EXCEPTION_INVENTORY_MISMATCH);
             for(ProductAvailability availability : p.getAvailabilities()) {
@@ -208,6 +256,7 @@ public class OrderServiceImpl  extends SalesManagerEntityServiceImpl<Long, Order
             }
             productService.update(p);
         }
+    	}
 
 
 

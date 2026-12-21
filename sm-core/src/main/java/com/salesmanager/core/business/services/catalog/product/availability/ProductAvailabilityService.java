@@ -43,5 +43,10 @@ public interface ProductAvailabilityService extends
 
 	Optional<ProductAvailability> getById(Long availabilityId, MerchantStore store);
 
+	List<ProductAvailability> findMatchingAvailability(
+	        Long productId,
+	        Long variantId,
+	        Integer merchantId,
+	        String region);
 
 }

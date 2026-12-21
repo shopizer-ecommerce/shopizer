@@ -62,7 +62,7 @@ import io.swagger.annotations.ApiImplicitParams;
 import io.swagger.annotations.SwaggerDefinition;
 import io.swagger.annotations.Tag;
 import springfox.documentation.annotations.ApiIgnore;
-
+import org.springframework.web.bind.annotation.RequestHeader;
 @RestController
 @RequestMapping("/api/v1")
 @Api(tags = { "Ordering api (Order Flow Api)" })
@@ -350,6 +350,7 @@ public class OrderApi {
 			@Valid @RequestBody PersistableOrder order, // order
 			@ApiIgnore MerchantStore merchantStore,
 			@ApiIgnore Language language,
+			@RequestHeader("Idempotency-Key") String idempotencyKey,
 			HttpServletRequest request,
 			HttpServletResponse response, Locale locale) throws Exception {
 
@@ -366,13 +367,25 @@ public class OrderApi {
 
 			ShoppingCart cart = shoppingCartService.getByCode(code, merchantStore);
 			if (cart == null) {
-				throw new ResourceNotFoundException("Cart code " + code + " does not exist");
+			    throw new ResourceNotFoundException(
+			            "Cart code " + code + " does not exist");
+			}
+
+			// An authenticated customer can only checkout their own cart.
+			if (cart.getCustomerId() == null
+			        || !cart.getCustomerId().equals(customer.getId())) {
+
+			    response.sendError(
+			            HttpServletResponse.SC_NOT_FOUND,
+			            "Shopping cart not found");
+
+			    return null;
 			}
 
 			order.setShoppingCartId(cart.getId());
 			order.setCustomerId(customer.getId());//That is an existing customer purchasing
 
-			Order modelOrder = orderFacade.processOrder(order, customer, merchantStore, language, locale);
+			Order modelOrder = orderFacade.processOrder(order, customer, merchantStore, language, locale,idempotencyKey);
 			Long orderId = modelOrder.getId();
 			modelOrder.setId(orderId);
 
@@ -408,7 +421,8 @@ public class OrderApi {
 			@PathVariable final String code,//shopping cart
 			@Valid @RequestBody PersistableAnonymousOrder order,//order
 			@ApiIgnore MerchantStore merchantStore,
-			@ApiIgnore Language language) {
+			@ApiIgnore Language language,
+			@RequestHeader("Idempotency-Key") String idempotencyKey) {
 
 		Validate.notNull(order.getCustomer(), "Customer must not be null");
 
@@ -444,7 +458,7 @@ public class OrderApi {
 			order.setShoppingCartId(cart.getId());
 
 			Order modelOrder = orderFacade.processOrder(order, customer, merchantStore, language,
-					LocaleUtils.getLocale(language));
+					LocaleUtils.getLocale(language),idempotencyKey);
 			Long orderId = modelOrder.getId();
 			//populate order confirmation
 			order.setId(orderId);
