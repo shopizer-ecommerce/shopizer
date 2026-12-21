@@ -107,6 +107,26 @@ public interface OrderService extends SalesManagerEntityService<Long, Order> {
 			throws ServiceException;
 
 
+	Order processOrder(
+	        Order order,
+	        Customer customer,
+	        List<ShoppingCartItem> items,
+	        OrderTotalSummary summary,
+	        Payment payment,
+	        MerchantStore store,
+	        boolean inventoryManagedByReservation
+	) throws ServiceException;
+
+	Order processOrder(
+	        Order order,
+	        Customer customer,
+	        List<ShoppingCartItem> items,
+	        OrderTotalSummary summary,
+	        Payment payment,
+	        Transaction transaction,
+	        MerchantStore store,
+	        boolean inventoryManagedByReservation
+	) throws ServiceException;
 
 	
 	/**

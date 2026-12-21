@@ -55,7 +55,7 @@ import io.swagger.annotations.ApiImplicitParams;
 import io.swagger.annotations.SwaggerDefinition;
 import io.swagger.annotations.Tag;
 import springfox.documentation.annotations.ApiIgnore;
-
+import com.salesmanager.core.model.order.Order;
 @Controller
 @RequestMapping("/api/v1")
 @Api(tags = { "Order payment resource (Order payment Api)" })
@@ -289,39 +289,46 @@ public class OrderPaymentApi {
 	 * @return
 	 * @throws Exception
 	 */
-	@RequestMapping(value = { "/private/orders/{id}/capture" }, method = RequestMethod.POST)
+	@RequestMapping(
+	        value = { "/private/orders/{id}/capture" },
+	        method = RequestMethod.POST)
 	@ResponseStatus(HttpStatus.OK)
 	@ResponseBody
-	@ApiImplicitParams({ @ApiImplicitParam(name = "store", dataType = "String", defaultValue = "DEFAULT"),
-			@ApiImplicitParam(name = "lang", dataType = "String", defaultValue = "en") })
-	public ReadableTransaction capturePayment(@PathVariable Long id, @ApiIgnore MerchantStore merchantStore,
-			@ApiIgnore Language language) {
-		/*
-		 * try {
-		 * 
-		 * // need order Order order = orderService.getById(id);
-		 * 
-		 * if (order == null) { response.sendError(404, "Order id " + id +
-		 * " does not exist"); return null; }
-		 * 
-		 * // need customer Customer customer =
-		 * customerService.getById(order.getCustomerId());
-		 * 
-		 * if (customer == null) { response.sendError(404, "Order id " + id +
-		 * " contains an invalid customer " + order.getCustomerId()); return
-		 * null; }
-		 * 
-		 * ReadableTransaction transaction =
-		 * orderFacade.captureOrder(merchantStore, order, customer, language);
-		 * 
-		 * return transaction;
-		 * 
-		 * } catch (Exception e) { LOGGER.error("Error while capturing payment",
-		 * e); try { response.sendError(503, "Error while capturing payment " +
-		 * e.getMessage()); } catch (Exception ignore) { } return null; }
-		 */
+	@ApiImplicitParams({
+	        @ApiImplicitParam(
+	                name = "store",
+	                dataType = "String",
+	                defaultValue = "DEFAULT"),
+	        @ApiImplicitParam(
+	                name = "lang",
+	                dataType = "String",
+	                defaultValue = "en")
+	})
+	public ReadableTransaction capturePayment(
+	        @PathVariable Long id,
+	        @ApiIgnore MerchantStore merchantStore,
+	        @ApiIgnore Language language) throws Exception {
 
-		return null;
+	    Order order = orderService.getOrder(id, merchantStore);
+
+	    if (order == null) {
+	        throw new ResourceNotFoundException(
+	                "Order not found: " + id);
+	    }
+
+	    Customer customer =
+	            customerService.getById(order.getCustomerId());
+
+	    if (customer == null) {
+	        throw new ResourceNotFoundException(
+	                "Customer not found for order: " + id);
+	    }
+
+	    return orderFacade.captureOrder(
+	            merchantStore,
+	            order,
+	            customer,
+	            language);
 	}
 
 	/**

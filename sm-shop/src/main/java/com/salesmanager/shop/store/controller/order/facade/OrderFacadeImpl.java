@@ -1,5 +1,14 @@
 package com.salesmanager.shop.store.controller.order.facade;
 
+
+import com.salesmanager.core.model.inventory.checkout.CheckoutAttemptStatus;
+import com.salesmanager.core.business.repositories.inventory.checkout.CheckoutAttemptRepository;
+import com.salesmanager.core.business.repositories.inventory.reservation.InventoryReservationRepository;
+import com.salesmanager.core.model.inventory.reservation.InventoryReservation;
+import com.salesmanager.core.business.services.inventory.reservation.ReservationService;
+import java.util.Optional;
+import com.salesmanager.core.business.services.catalog.product.availability.ProductAvailabilityService;
+import com.salesmanager.core.model.inventory.checkout.CheckoutAttempt;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -109,12 +118,22 @@ import com.salesmanager.shop.utils.EmailTemplatesUtils;
 import com.salesmanager.shop.utils.ImageFilePath;
 import com.salesmanager.shop.utils.LabelUtils;
 import com.salesmanager.shop.utils.LocaleUtils;
-
+import com.salesmanager.core.business.services.inventory.checkout.CheckoutAttemptService;
 @Service("orderFacade")
 public class OrderFacadeImpl implements OrderFacade {
 
 	private static final Logger LOGGER = LoggerFactory.getLogger(OrderFacadeImpl.class);
 
+	@Inject
+	private ReservationService reservationService;
+	@Inject
+	private CheckoutAttemptService checkoutAttemptService;
+	@Inject
+	private CheckoutAttemptRepository checkoutAttemptRepository;
+	@Inject
+	private ProductAvailabilityService productAvailabilityService;
+	@Inject
+	private InventoryReservationRepository inventoryReservationRepository;
 	@Inject
 	private OrderService orderService;
 	@Inject
@@ -317,11 +336,13 @@ public class OrderFacadeImpl implements OrderFacade {
 	 * Submitted object must be valided prior to the invocation of this method
 	 */
 	@Override
-	public Order processOrder(ShopOrder order, Customer customer, MerchantStore store, Language language)
-			throws ServiceException {
+	public Order processOrder(
+	        ShopOrder order,
+	        Customer customer,
+	        MerchantStore store,
+	        Language language) throws ServiceException {
 
-		return processOrderModel(order, customer, null, store, language);
-
+	    return processOrderModel(order, customer, null, store, language);
 	}
 
 	@Override
@@ -562,6 +583,47 @@ public class OrderFacadeImpl implements OrderFacade {
 			throw new ServiceException(e);
 		}
 
+	}
+	
+	private Optional<ProductAvailability> findInventoryForCartItem(
+	        ShoppingCartItem item,
+	        MerchantStore store) throws ServiceException {
+
+	    if (item == null
+	            || item.getProductId() == null
+	            || item.getQuantity() == null
+	            || item.getQuantity() <= 0) {
+
+	        throw new ServiceException(
+	                ServiceException.EXCEPTION_INVENTORY_MISMATCH);
+	    }
+
+	    // Resolve the product using its ID and merchant.
+	    Product product = productService
+	            .retrieveById(item.getProductId(), store)
+	            .orElseThrow(() -> new ServiceException(
+	                    ServiceException.EXCEPTION_INVENTORY_MISMATCH));
+
+	    // Virtual products do not require physical inventory.
+	    if (product.isProductVirtual()) {
+	        return Optional.empty();
+	    }
+
+	    // Find the matching physical inventory record.
+	    List<ProductAvailability> availabilities =
+	            productAvailabilityService.findMatchingAvailability(
+	                    product.getId(),
+	                    item.getVariant(),
+	                    store.getId(),
+	                    Constants.ALL_REGIONS);
+
+	    // Reject missing or ambiguous inventory.
+	    if (availabilities == null || availabilities.size() != 1) {
+	        throw new ServiceException(
+	                ServiceException.EXCEPTION_INVENTORY_MISMATCH);
+	    }
+
+	    return Optional.of(availabilities.get(0));
 	}
 
 	private void orderCustomer(Customer customer, Order order, Language language) throws Exception {
@@ -1193,15 +1255,24 @@ public class OrderFacadeImpl implements OrderFacade {
 	 * Process order from api
 	 */
 	@Override
+	
 	public Order processOrder(com.salesmanager.shop.model.order.v1.PersistableOrder order, Customer customer,
-			MerchantStore store, Language language, Locale locale) throws ServiceException {
-
+	        MerchantStore store, Language language, Locale locale, String idempotencyKey)
+	        throws ServiceException {
 		Validate.notNull(order, "Order cannot be null");
 		Validate.notNull(customer, "Customer cannot be null");
 		Validate.notNull(store, "MerchantStore cannot be null");
 		Validate.notNull(language, "Language cannot be null");
 		Validate.notNull(locale, "Locale cannot be null");
+		
+		CheckoutAttempt checkoutAttempt = null;
 
+		List<InventoryReservation> reservations = Collections.emptyList();
+
+		boolean processingClaimed = false;
+
+		
+		
 		try {
 
 
@@ -1214,11 +1285,46 @@ public class OrderFacadeImpl implements OrderFacade {
 			if (cart == null) {
 				throw new ServiceException("Shopping cart with id " + shoppingCartId + " does not exist");
 			}
+			
+			checkoutAttempt = checkoutAttemptService.createOrGet(
+			        idempotencyKey,
+			        cart.getId(),
+			        customer.getId(),
+			        store
+			);
+			// Return the original result for a completed or pending checkout.
+			// Never process payment again for an existing idempotency key.
+			Order existingOrder =
+			        getExistingCheckoutResult(checkoutAttempt, store);
+
+			if (existingOrder != null) {
+			    return existingOrder;
+			}
 
 			Set<ShoppingCartItem> shoppingCartItems = cart.getLineItems();
 
 			List<ShoppingCartItem> items = new ArrayList<ShoppingCartItem>(shoppingCartItems);
 
+			
+			Map<Long, Integer> requestedInventory = new HashMap<>();
+
+			for (ShoppingCartItem item : items) {
+
+			    Optional<ProductAvailability> availabilityOptional =
+			            findInventoryForCartItem(item, store);
+
+			    if (availabilityOptional.isPresent()) {
+
+			        Long availabilityId = availabilityOptional.get().getId();
+
+			        requestedInventory.merge(
+			                availabilityId,
+			                item.getQuantity(),
+			                Integer::sum
+			        );
+			    }
+			}
+			
 			Set<OrderProduct> orderProducts = new LinkedHashSet<OrderProduct>();
 
 			OrderProductPopulator orderProductPopulator = new OrderProductPopulator();
@@ -1293,6 +1399,15 @@ public class OrderFacadeImpl implements OrderFacade {
 						+ strCalculatedTotal + " (received " + submitedAmount + ") please recalculate the order and submit again");
 			}
 
+			
+
+			if (!requestedInventory.isEmpty()) {
+
+			    reservations = reservationService.reserveAll(
+			            checkoutAttempt,
+			            requestedInventory
+			    );
+			}
 			modelOrder.setTotal(calculatedAmount);
 			List<com.salesmanager.core.model.order.OrderTotal> totals = orderTotalSummary.getTotals();
 			Set<com.salesmanager.core.model.order.OrderTotal> set = new HashSet<com.salesmanager.core.model.order.OrderTotal>();
@@ -1323,10 +1438,35 @@ public class OrderFacadeImpl implements OrderFacade {
 				}
 			}
 
-
+			checkoutAttempt =
+			        checkoutAttemptService.claimForProcessing(
+			                checkoutAttempt.getId(),
+			                requestedInventory
+			        );
+			processingClaimed = true;
+			
 			//order service
-			modelOrder = orderService.processOrder(modelOrder, customer, items, orderTotalSummary, paymentModel, store);
+			modelOrder = orderService.processOrder(modelOrder, customer, items, orderTotalSummary, paymentModel, store,  true);
 
+			checkoutAttemptService.linkOrder(
+			        checkoutAttempt.getId(),
+			        modelOrder.getId()
+			);
+			
+			if (modelOrder.getStatus() == OrderStatus.PROCESSED) {
+
+			    if (!reservations.isEmpty()) {
+			        reservationService.confirmAll(reservations);
+			    }
+
+			    checkoutAttemptService.markConfirmed(
+			            checkoutAttempt.getId());
+
+			} else {
+
+			    checkoutAttemptService.markPaymentPending(
+			            checkoutAttempt.getId());
+			}
 			// update cart
 			try {
 				cart.setOrderId(modelOrder.getId());
@@ -1352,8 +1492,40 @@ public class OrderFacadeImpl implements OrderFacade {
 
 		} catch (Exception e) {
 
-			throw new ServiceException(e);
+		    if (checkoutAttempt != null && processingClaimed) {
 
+		        try {
+
+		            if (isDefinitivePaymentDecline(e)) {
+
+		                // Definitive decline: inventory can be released.
+		                if (!reservations.isEmpty()) {
+		                    reservationService.releaseAll(reservations);
+		                }
+
+		                checkoutAttemptService.markFailed(
+		                        checkoutAttempt.getId());
+
+		            } else {
+
+		                // Uncertain or unclassified failure:
+		                // preserve inventory for reconciliation.
+		                checkoutAttemptService.markRequiresReconciliation(
+		                        checkoutAttempt.getId());
+		            }
+
+		        } catch (Exception lifecycleException) {
+
+		            LOGGER.error(
+		                    "Failed to update checkout lifecycle for attempt "
+		                            + checkoutAttempt.getId(),
+		                    lifecycleException);
+
+		            e.addSuppressed(lifecycleException);
+		        }
+		    }
+
+		    throw new ServiceException(e);
 		}
 
 	}
@@ -1411,23 +1583,109 @@ public class OrderFacadeImpl implements OrderFacade {
 
 		return returnList;
 	}
+	
+	private boolean isDefinitivePaymentDecline(Throwable exception) {
 
-	@Override
-	public ReadableTransaction captureOrder(MerchantStore store, Order order, Customer customer, Language language)
-			throws Exception {
-		Transaction transactionModel = paymentService.processCapturePayment(order, customer, store);
+	    Throwable current = exception;
 
-		ReadableTransaction transaction = new ReadableTransaction();
-		ReadableTransactionPopulator trxPopulator = new ReadableTransactionPopulator();
-		trxPopulator.setOrderService(orderService);
-		trxPopulator.setPricingService(pricingService);
+	    while (current != null) {
 
-		trxPopulator.populate(transactionModel, transaction, store, language);
+	        if (current instanceof ServiceException) {
 
-		return transaction;
+	            ServiceException serviceException =
+	                    (ServiceException) current;
 
+	            if (serviceException.getExceptionType()
+	                    == ServiceException.EXCEPTION_PAYMENT_DECLINED) {
+	                return true;
+	            }
+	        }
+
+	        current = current.getCause();
+	    }
+
+	    return false;
 	}
 
+	@Override
+	public ReadableTransaction captureOrder(
+	        MerchantStore store,
+	        Order order,
+	        Customer customer,
+	        Language language) throws Exception {
+
+	    CheckoutAttempt attempt =
+	            checkoutAttemptRepository.findByOrderId(order.getId());
+
+	    if (attempt == null) {
+	        throw new ServiceException(
+	                "No checkout attempt found for order " + order.getId());
+	    }
+
+	    try {
+	        checkoutAttemptService.claimForCapture(attempt.getId());
+	    } catch (Exception e) {
+	        LOGGER.error(
+	            "Capture claim failed. Attempt ID: {}, Status: {}",
+	            attempt.getId(),
+	            attempt.getStatus(),
+	            e
+	        );
+	        throw e;
+	    }
+	    try {
+
+	        Transaction transaction =
+	                paymentService.processCapturePayment(
+	                        order,
+	                        customer,
+	                        store);
+
+	        List<InventoryReservation> reservations =
+	                inventoryReservationRepository.findByCheckoutAttempt_Id(
+	                        attempt.getId());
+
+	        if (!reservations.isEmpty()) {
+	            reservationService.confirmAll(reservations);
+	        }
+
+	        checkoutAttemptService.markConfirmed(attempt.getId());
+
+	        ReadableTransaction readableTransaction =
+	                new ReadableTransaction();
+
+	        ReadableTransactionPopulator populator =
+	                new ReadableTransactionPopulator();
+
+	        populator.setOrderService(orderService);
+	        populator.setPricingService(pricingService);
+
+	        populator.populate(
+	                transaction,
+	                readableTransaction,
+	                store,
+	                language);
+
+	        return readableTransaction;
+
+	    } catch (Exception e) {
+
+	        try {
+	            checkoutAttemptService.markCaptureRequiresReconciliation(
+	                    attempt.getId());
+
+	        } catch (Exception lifecycleException) {
+	            LOGGER.error(
+	                    "Unable to update capture lifecycle for attempt "
+	                            + attempt.getId(),
+	                    lifecycleException);
+
+	            e.addSuppressed(lifecycleException);
+	        }
+
+	        throw e;
+	    }
+	}
 	@Override
 	public List<ReadableOrderStatusHistory> getReadableOrderHistory(Long orderId, MerchantStore store,
 			Language language) {
@@ -1644,5 +1902,68 @@ public class OrderFacadeImpl implements OrderFacade {
 			e.printStackTrace();
 		}
 
+	}
+	
+	private Order getExistingCheckoutResult(
+	        CheckoutAttempt attempt,
+	        MerchantStore store) throws ServiceException {
+
+	    CheckoutAttemptStatus status = attempt.getStatus();
+
+	    switch (status) {
+
+	        case CONFIRMED:
+	        case PAYMENT_PENDING:
+
+	            if (attempt.getOrderId() == null) {
+	                throw new ServiceException(
+	                        ServiceException.EXCEPTION_VALIDATION,
+	                        "Checkout attempt has no associated order");
+	            }
+
+	            Order existingOrder =
+	                    orderService.getOrder(attempt.getOrderId(), store);
+
+	            if (existingOrder == null) {
+	                throw new ServiceException(
+	                        ServiceException.EXCEPTION_VALIDATION,
+	                        "Original checkout order could not be found");
+	            }
+
+	            return existingOrder;
+
+	        case PROCESSING:
+	        case CAPTURE_PROCESSING:
+
+	            throw new ServiceException(
+	                    ServiceException.EXCEPTION_VALIDATION,
+	                    "Checkout is already being processed");
+
+	        case REQUIRES_RECONCILIATION:
+
+	            throw new ServiceException(
+	                    ServiceException.EXCEPTION_VALIDATION,
+	                    "Checkout requires payment reconciliation. "
+	                            + "A new payment attempt cannot be started");
+
+	        case FAILED:
+	        case EXPIRED:
+
+	            throw new ServiceException(
+	                    ServiceException.EXCEPTION_VALIDATION,
+	                    "This checkout attempt cannot be reused");
+
+	        case CREATED:
+	        case RESERVED:
+
+	            // Continue the normal checkout flow.
+	            return null;
+
+	        default:
+
+	            throw new ServiceException(
+	                    ServiceException.EXCEPTION_VALIDATION,
+	                    "Unsupported checkout attempt status");
+	    }
 	}
 }
